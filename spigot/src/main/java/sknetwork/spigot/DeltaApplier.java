@@ -405,9 +405,7 @@ final class DeltaApplier extends BukkitRunnable {
 			return;
 		plugin.getLogger().warning("cannot read {" + localName + "} of type '" + type
 				+ "' on this server, so it is missing from the mirror. " + dropped
-				+ " change(s) dropped so far. Every server needs the same Skript and plugin versions."
-				+ " Some Skript types, itemtypes carrying item meta among them, do not survive"
-				+ " being serialised at all.");
+				+ " change(s) dropped so far. Every server needs the same Skript and plugin versions.");
 	}
 
 	private void forget(String localName) {
