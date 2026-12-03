@@ -75,7 +75,9 @@ public final class SkNetworkSpigot extends JavaPlugin implements NetworkAccess {
 		// has to be before Skript parses config.sk, which it does in its own onEnable
 		if (config.forceSkriptConfig())
 			configureSkript(false);
+	}
 
+	private void registerStorage() {
 		if (config.prefix().indexOf('#') >= 0) {
 			// registering anyway would make us Skript's catch-all, and save() would then
 			// drop every variable without our prefix instead of letting variables.csv have it
@@ -92,6 +94,14 @@ public final class SkNetworkSpigot extends JavaPlugin implements NetworkAccess {
 
 	@Override
 	public void onEnable() {
+		// Not in onLoad. The first touch of Skript's Variables class runs its static
+		// block, which caches Classes.getExactClassInfo(Object.class) for the
+		// ConfigurationSerializable resolver. Before Skript's onEnable that is still
+		// null, and every saved item with a name or lore then throws on load. The NPE
+		// kills Skript's startup task, so the rest of variables.csv and every script on
+		// the server never load. Skript reads the storage types in that same task, a
+		// tick after all plugins enable, so registering here is still in time.
+		registerStorage();
 		if (Skript.getVersion().isSmallerThan(OLDEST_SKRIPT)) {
 			getLogger().severe(SkNetwork.NAME + " " + getPluginMeta().getVersion() + " needs Skript "
 					+ OLDEST_SKRIPT + " or newer, and this server runs Skript " + Skript.getVersion()
@@ -124,7 +134,8 @@ public final class SkNetworkSpigot extends JavaPlugin implements NetworkAccess {
 				.loadModules(new NetworkModule());
 		getServer().getScheduler().runTaskTimer(this, this::heartbeat, 100L, 100L);
 
-		// Skript loads its variables in its own onEnable, which has not run yet
+		// Skript loads its variables in a task a tick after every plugin enables, so
+		// what it made of config.sk is only known then
 		getServer().getScheduler().runTask(this, this::reportStorageState);
 		getServer().getScheduler().runTask(this, this::reportPushedScripts);
 	}
