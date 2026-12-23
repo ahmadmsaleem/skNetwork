@@ -22,12 +22,20 @@ public final class Frame {
 		return new PacketIn(payload);
 	}
 
+	/** Writes this frame and sends it on its way. */
 	public void write(DataOutputStream out) throws IOException {
+		synchronized (out) {
+			append(out);
+			out.flush();
+		}
+	}
+
+	/** Leaves this frame in the stream's buffer, so many small ones can share a packet. The caller flushes. */
+	public void append(DataOutputStream out) throws IOException {
 		synchronized (out) {
 			VarInt.write(out, payload.length + 1);
 			out.writeByte(opcode);
 			out.write(payload);
-			out.flush();
 		}
 	}
 

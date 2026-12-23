@@ -1,10 +1,14 @@
 package sknetwork.proxy.core;
 
+import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.io.RandomAccessFile;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -12,12 +16,14 @@ import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 
 import sknetwork.common.Log;
 import sknetwork.common.VariableEntry;
+import sknetwork.common.VariableName;
 
 /**
  * The append-only change log. Same CSV shape as Skript's variables.csv with a
@@ -45,7 +51,17 @@ final class CsvChangeLog implements Storage, FileMaintenance {
 			# Compacting rewrites it to one line per key.
 			# Never modify this file by hand.
 			""";
+
+	/**
+	 * The last line after a clean stop, and taken off again on the next start. Without it,
+	 * writes that backends saw may never have reached the disk.
+	 */
+	private static final String CLOSED = "# closed\n";
+
 	private static final int MIN_LINES_BEFORE_COMPACT = 1_000;
+
+	/** A compacted log holds one line per key, so at 1.0 the very next write is due another. */
+	private static final double MIN_COMPACT_RATIO = 1.5;
 
 	private static final String BACKUP_FOLDER = "backup";
 
@@ -62,6 +78,9 @@ final class CsvChangeLog implements Storage, FileMaintenance {
 	private Writer out;
 	private long dataLines;
 	private boolean dirty;
+
+	/** A write was refused by the disk, so this file no longer tells the whole story. */
+	private boolean lostWrites;
 	private volatile long lastCompaction;
 	private volatile long lastFlush;
 	private volatile boolean mayBeMissingKeys;
@@ -74,31 +93,81 @@ final class CsvChangeLog implements Storage, FileMaintenance {
 		this.file = file;
 		this.backup = new File(file.getPath() + ".bak");
 		this.temp = new File(file.getPath() + ".tmp");
-		this.compactRatio = compactRatio;
+		this.compactRatio = usable(compactRatio, log);
 		this.noPersist = noPersist;
 		this.log = log;
 	}
 
+	/** Written as a test for what is allowed, so that NaN is not. */
+	private static double usable(double ratio, Log log) {
+		if (ratio >= MIN_COMPACT_RATIO)
+			return ratio;
+		log.warn("'compact-when: " + ratio + "' would rewrite the whole log on almost every write, "
+				+ "so " + MIN_COMPACT_RATIO + " is used instead");
+		return MIN_COMPACT_RATIO;
+	}
+
 	@Override
 	public synchronized long open(VariableStore store) throws IOException {
-		File source = file;
-		if (!file.isFile() && backup.isFile()) {
+		boolean fromBackup = !file.isFile() && backup.isFile();
+		if (fromBackup) {
 			log.warn(file.getName() + " is missing but " + backup.getName() + " is not - "
 					+ "recovering from the backup, which may be one compaction behind");
-			source = backup;
+			// moved into place whole, so a crash halfway cannot leave a piece of it as the log
+			Files.copy(backup.toPath(), temp.toPath(), StandardCopyOption.REPLACE_EXISTING);
+			Files.move(temp.toPath(), file.toPath(),
+					StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
 		}
 
 		long highWater = 0;
 		dataLines = 0;
 		mayBeMissingKeys = !noPersist.isEmpty();
 
-		if (source.isFile()) {
-			List<String> lines = Files.readAllLines(source.toPath(), StandardCharsets.UTF_8);
-			int broken = 0;
-			int scrubbed = 0;
+		if (file.isFile()) {
+			boolean cutOff = dropCutOffLine();
+			boolean closed = takeOffClosed();
+			Replay replay = replay(store);
+			highWater = replay.highWater();
+			int broken = replay.broken();
+			int scrubbed = replay.scrubbed();
 
-			for (String line : lines) {
+			mayBeMissingKeys |= broken > 0 || cutOff || fromBackup || !closed;
+
+			if (broken > 0)
+				log.warn("skipped " + broken + " unreadable line(s) in " + file.getName());
+			log.info("replayed " + (dataLines - scrubbed) + " line(s) from " + file.getName() + ", "
+					+ store.size() + " variable(s) live at seq " + highWater);
+
+			out = openAppend(file);
+			if (scrubbed > 0) {
+				log.info(scrubbed + " line(s) matched 'no-persist' and were left out of memory; "
+						+ "rewriting " + file.getName() + " without them");
+				scrub(store, highWater);
+			}
+			return highWater;
+		}
+
+		log.info("no " + file.getName() + " yet, starting empty");
+		out = openAppend(file);
+		return highWater;
+	}
+
+
+	private record Replay(long highWater, int broken, int scrubbed) {
+	}
+
+	private Replay replay(VariableStore store) throws IOException {
+		long highWater = 0;
+		int broken = 0;
+		int scrubbed = 0;
+
+		// decoded leniently on purpose: a damaged character has to cost one line, not stop
+		// the proxy from starting
+		try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+				new FileInputStream(file), StandardCharsets.UTF_8))) {
+			for (String line = reader.readLine(); line != null; line = reader.readLine()) {
 				String trimmed = line.trim();
+
 				if (trimmed.startsWith(HEADER_PREFIX)) {
 					highWater = Math.max(highWater, headerSeq(trimmed));
 					continue;
@@ -134,6 +203,8 @@ final class CsvChangeLog implements Storage, FileMaintenance {
 
 				if (type == null || value.isEmpty()) {
 					store.delete(name);
+					if (VariableName.isTree(name) && !CsvLine.LIST_ONLY.equals(display))
+						store.delete(VariableName.treeBase(name));
 				} else {
 					try {
 						store.set(name, type, HexFormat.of().parseHex(value), display, seq);
@@ -146,28 +217,9 @@ final class CsvChangeLog implements Storage, FileMaintenance {
 				highWater = Math.max(highWater, seq);
 				dataLines++;
 			}
-
-			mayBeMissingKeys |= broken > 0 || source == backup;
-
-			if (broken > 0)
-				log.warn("skipped " + broken + " unreadable line(s) in " + source.getName());
-			log.info("replayed " + (dataLines - scrubbed) + " line(s) from " + source.getName() + ", "
-					+ store.size() + " variable(s) live at seq " + highWater);
-
-			out = openAppend(file, source == backup);
-			if (scrubbed > 0) {
-				log.info(scrubbed + " line(s) matched 'no-persist' and were left out of memory; "
-						+ "rewriting " + file.getName() + " without them");
-				scrub(store, highWater);
-			}
-			return highWater;
 		}
-
-		log.info("no " + file.getName() + " yet, starting empty");
-		out = openAppend(file, source == backup);
-		return highWater;
+		return new Replay(highWater, broken, scrubbed);
 	}
-
 
 	private long headerSeq(String line) {
 		int marker = line.indexOf("seq=");
@@ -180,10 +232,66 @@ final class CsvChangeLog implements Storage, FileMaintenance {
 		}
 	}
 
-	private Writer openAppend(File target, boolean rewriteFromBackup) throws IOException {
-		if (rewriteFromBackup && backup.isFile())
-			Files.copy(backup.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+	/**
+	 * Every line this class writes ends in a newline, so one that does not was cut short by
+	 * a crash. It has to leave the file and not only this replay: half a value can still
+	 * read as a whole one, and once more lines follow it nothing shows that it ever was.
+	 *
+	 * @return whether there was one
+	 */
+	private boolean dropCutOffLine() throws IOException {
+		try (RandomAccessFile bytes = new RandomAccessFile(file, "rw")) {
+			long end = endOfLastWholeLine(bytes);
+			if (end == bytes.length())
+				return false;
+			log.warn("the last line of " + file.getName() + " was cut short, which is what a crash "
+					+ "leaves behind. It is dropped, and every server is sent a full copy");
+			bytes.setLength(end);
+			return true;
+		}
+	}
 
+	/**
+	 * Taken off instead of adding a line that says it is open again, because that needs room
+	 * on the disk. The proxy has to start on a full one too, and without the room for that
+	 * line a crash later would have passed for a clean stop.
+	 *
+	 * @return whether the last stop was a clean one
+	 */
+	private boolean takeOffClosed() throws IOException {
+		byte[] marker = ("\n" + CLOSED).getBytes(StandardCharsets.UTF_8);
+		try (RandomAccessFile bytes = new RandomAccessFile(file, "rw")) {
+			long start = bytes.length() - marker.length;
+			if (start < 0)
+				return false;
+			byte[] end = new byte[marker.length];
+			bytes.seek(start);
+			bytes.readFully(end);
+			if (!Arrays.equals(end, marker))
+				return false;
+			// all but the newline, which belongs to the line before
+			bytes.setLength(start + 1);
+			return true;
+		}
+	}
+
+	/** Read backwards in blocks, because a cut off line can be megabytes long. */
+	private static long endOfLastWholeLine(RandomAccessFile bytes) throws IOException {
+		byte[] block = new byte[8192];
+		long end = bytes.length();
+		while (end > 0) {
+			int size = (int) Math.min(block.length, end);
+			bytes.seek(end - size);
+			bytes.readFully(block, 0, size);
+			for (int i = size - 1; i >= 0; i--)
+				if (block[i] == '\n')
+					return end - size + i + 1;
+			end -= size;
+		}
+		return 0;
+	}
+
+	private Writer openAppend(File target) throws IOException {
 		boolean fresh = !target.isFile() || target.length() == 0;
 		Writer writer = new BufferedWriter(new OutputStreamWriter(
 				new FileOutputStream(target, true), StandardCharsets.UTF_8));
@@ -206,6 +314,7 @@ final class CsvChangeLog implements Storage, FileMaintenance {
 			dataLines++;
 			dirty = true;
 		} catch (IOException e) {
+			lostWrites = true;
 			log.error("could not append to " + file.getName() + " - the change is live in memory "
 					+ "but will not survive a restart", e);
 		}
@@ -226,6 +335,7 @@ final class CsvChangeLog implements Storage, FileMaintenance {
 			dirty = false;
 			lastFlush = System.currentTimeMillis();
 		} catch (IOException e) {
+			lostWrites = true;
 			log.error("could not flush " + file.getName(), e);
 		}
 	}
@@ -337,6 +447,7 @@ final class CsvChangeLog implements Storage, FileMaintenance {
 					new FileOutputStream(file, true), StandardCharsets.UTF_8));
 			dataLines = live.size();
 			dirty = false;
+			lostWrites = false;
 			lastCompaction = System.currentTimeMillis();
 
 			log.info("compacted " + file.getName() + ": " + before + " lines -> " + dataLines);
@@ -356,10 +467,11 @@ final class CsvChangeLog implements Storage, FileMaintenance {
 
 	@Override
 	public synchronized void close() {
-		flush();
 		if (out == null)
 			return;
 		try {
+			if (!lostWrites)
+				out.write(CLOSED);
 			out.close();
 		} catch (IOException e) {
 			log.error("could not close " + file.getName(), e);

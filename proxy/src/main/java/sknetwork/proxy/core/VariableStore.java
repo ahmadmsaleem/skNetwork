@@ -3,7 +3,8 @@ package sknetwork.proxy.core;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -12,8 +13,8 @@ import sknetwork.common.VariableName;
 
 final class VariableStore {
 
-
-	private final Map<String, VariableEntry> variables = new ConcurrentHashMap<>();
+	/** Sorted, so clearing a list finds it instead of reading every variable on the network. */
+	private final ConcurrentNavigableMap<String, VariableEntry> variables = new ConcurrentSkipListMap<>();
 
 	void set(String name, String type, byte[] value, String display, long seq) {
 		variables.put(name, new VariableEntry(type, value, display, seq));
@@ -23,8 +24,7 @@ final class VariableStore {
 		if (!VariableName.isTree(name))
 			return variables.remove(name) != null;
 
-		String base = VariableName.treeBase(name);
-		return variables.keySet().removeIf(key -> VariableName.inTree(key, base));
+		return VariableName.removeTree(variables.keySet(), VariableName.treeBase(name));
 	}
 
 	VariableEntry get(String name) {
@@ -43,7 +43,6 @@ final class VariableStore {
 		Pattern pattern = NamePatterns.compile(glob);
 		return variables.entrySet().stream()
 				.filter(entry -> pattern.matcher(entry.getKey()).matches())
-				.sorted(Map.Entry.comparingByKey())
 				.collect(Collectors.toList());
 	}
 

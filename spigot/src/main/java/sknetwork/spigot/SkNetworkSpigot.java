@@ -8,6 +8,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.logging.Logger;
 
 import ch.njol.skript.Skript;
 import ch.njol.skript.SkriptConfig;
@@ -45,6 +46,8 @@ public final class SkNetworkSpigot extends JavaPlugin implements NetworkAccess {
 	private static final Version OLDEST_SKRIPT = new Version(2, 16, 0);
 
 	private static final int KEYFRAME_EVERY = 12;
+
+	private static final long LAST_WRITES_WAIT_MS = 10_000;
 
 	private SkNetworkConfig config;
 	private ProxyClient client;
@@ -119,7 +122,7 @@ public final class SkNetworkSpigot extends JavaPlugin implements NetworkAccess {
 					+ "falling back to echo suppression for sets as well as deletes");
 
 		requests = new AtomicRequests(config.atomicTimeoutMs());
-		client = new ProxyClient(this, config.host(), config.port(), config.token(), config.serverName());
+		client = new ProxyClient(connectionHost(), config.host(), config.port(), config.token(), config.serverName());
 		scripts = new ScriptSync(this, new File(skriptDataFolder(), "scripts"));
 		applier = new DeltaApplier(this, client.inboundQueue());
 		getServer().getPluginManager().registerEvents(new PlayerWatch(this), this);
@@ -158,11 +161,26 @@ public final class SkNetworkSpigot extends JavaPlugin implements NetworkAccess {
 	public void onDisable() {
 		if (applier != null)
 			applier.cancel();
-		if (client != null)
+		if (client != null) {
+			sendLastWrites();
 			client.stop();
+		}
 		// the applier is gone, so nothing else would sweep these
 		if (requests != null)
 			requests.sweep(false);
+	}
+
+	/** Scripts save a lot in the last tick before a stop, and Skript hands it over on its own thread. */
+	private void sendLastWrites() {
+		if (!isSynced())
+			return;
+		try {
+			if (!SkriptBridge.awaitSaves(config.prefix(), LAST_WRITES_WAIT_MS))
+				getLogger().warning("Skript was still handing over variables after "
+						+ LAST_WRITES_WAIT_MS / 1000 + "s, so the last writes may not have been sent");
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
 	}
 
 	/**
@@ -318,9 +336,91 @@ public final class SkNetworkSpigot extends JavaPlugin implements NetworkAccess {
 		return client;
 	}
 
-	/** Skript's write thread can reach us before onEnable built the client. */
-	boolean sendMutation(MutationMode mode, String wireName, String type, byte[] value, String display) {
-		return client != null && client.sendMutation(mode, wireName, type, value, display);
+	/**
+	 * Sends a write Skript has already put in its own map, or notes that this server now
+	 * holds a value the network does not. Skript's write thread can get here before
+	 * onEnable built the client.
+	 */
+	void sendWrite(MutationMode mode, String wireName, String type, byte[] value) {
+		if (client == null)
+			warnDroppedWrite(config.prefix() + wireName, true);
+		else if (mode == MutationMode.DELETE && wireName.equals("*"))
+			refuseToClearEverything();
+		else
+			client.write(mode, wireName, type, value, describe(type, value));
+	}
+
+	/**
+	 * With a prefix like {@code net::}, {@code {net::*}} is every variable on the network,
+	 * and no script should lose a whole network over one line. Skript has already emptied it
+	 * here though, and scripts that find everything unset start writing defaults over the
+	 * real values, so this server fetches its copy again straight away.
+	 */
+	private void refuseToClearEverything() {
+		String everything = config.prefix() + "*";
+		getLogger().warning("a script here cleared {" + everything + "}. With '" + config.prefix()
+				+ "' as the prefix that is every variable on the network, so nothing was deleted, and "
+				+ "this server is fetching its copy again. To clear something on purpose, name the "
+				+ "list: delete {" + config.prefix() + "coins::*}");
+		client.startOver("*");
+	}
+
+	/** The applier is only missing for the moment between the two being made. */
+	private ProxyClient.Host connectionHost() {
+		return new ProxyClient.Host() {
+			@Override
+			public Logger logger() {
+				return getLogger();
+			}
+
+			@Override
+			public String skriptVersion() {
+				return SkNetworkSpigot.this.skriptVersion();
+			}
+
+			@Override
+			public long manifestVersion() {
+				return SkNetworkSpigot.this.manifestVersion();
+			}
+
+			@Override
+			public boolean usePlayerUuids() {
+				return SkNetworkSpigot.this.usePlayerUuids();
+			}
+
+			@Override
+			public boolean needsFullSnapshot() {
+				return applier != null && applier.loop().needsFullSnapshot();
+			}
+
+			@Override
+			public void requestFullSnapshot() {
+				if (applier != null)
+					applier.loop().requestFullSnapshot();
+			}
+
+			@Override
+			public void unsynced(String wireName) {
+				if (applier != null)
+					applier.loop().markUnsynced(SkriptBridge.normalize(config.prefix() + wireName));
+			}
+
+			@Override
+			public void refused(String wireName) {
+				warnDroppedWrite(SkriptBridge.normalize(config.prefix() + wireName), true);
+			}
+
+			@Override
+			public void sessionEnded() {
+				if (applier != null)
+					applier.loop().sessionEnded();
+			}
+
+			@Override
+			public void disconnected() {
+				onDisconnected();
+			}
+		};
 	}
 
 	/**
@@ -424,7 +524,7 @@ public final class SkNetworkSpigot extends JavaPlugin implements NetworkAccess {
 	void warnDroppedWrite(String name, boolean appliedLocally) {
 		droppedWrites.incrementAndGet();
 		if (appliedLocally && applier != null)
-			applier.markUnsynced(name);
+			applier.loop().markUnsynced(name);
 		if (!dropWarnings.allow())
 			return;
 

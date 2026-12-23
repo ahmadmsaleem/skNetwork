@@ -12,6 +12,9 @@ proxy:
 # Which variables are network variables. Skript decides the actual routing from
 # the 'pattern' in its own config.sk, so this must match it. It is used here for
 # stripping the prefix and for error messages.
+#
+# With a prefix that ends in "::", such as "net::", {net::*} is every variable on
+# the network at once. Clearing that is refused, so name a list: {net::coins::*}.
 prefix: "?"
 
 # Whether skNetwork writes its own database block into plugins/Skript/config.sk
