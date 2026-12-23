@@ -59,7 +59,7 @@ public final class SkNetworkBungee extends Plugin {
 			server.actions(this::connect);
 			server.reloader(() -> ProxySettings.from(new BungeeConfig(loadConfig())));
 		} catch (IOException e) {
-			getLogger().severe("could not bind " + settings.bind() + ":" + settings.port()
+			getLogger().severe("could not start on " + settings.bind() + ":" + settings.port()
 					+ " - " + e.getMessage());
 			server = null;
 			return;

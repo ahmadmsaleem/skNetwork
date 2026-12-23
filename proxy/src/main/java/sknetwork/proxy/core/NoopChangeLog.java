@@ -7,9 +7,10 @@ final class NoopChangeLog implements Storage {
 		return 0;
 	}
 
+	/** Always: nothing is kept, and the count starts over, so an old number means nothing here. */
 	@Override
 	public boolean mayBeMissingKeys() {
-		return false;
+		return true;
 	}
 
 	@Override

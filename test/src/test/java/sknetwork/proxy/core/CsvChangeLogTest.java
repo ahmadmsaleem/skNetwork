@@ -1,21 +1,34 @@
 package sknetwork.proxy.core;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.io.FilterWriter;
 import java.io.IOException;
+import java.io.Writer;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+
+import sknetwork.common.VariableEntry;
 
 class CsvChangeLogTest {
 
@@ -535,6 +548,316 @@ class CsvChangeLogTest {
 	private String backupText() throws IOException {
 		File bak = new File(folder, "network.csv.bak");
 		return bak.isFile() ? Files.readString(bak.toPath(), StandardCharsets.UTF_8) : "";
+	}
+
+	@Test
+	void replaysThousandsOfClearedListsWithoutReadingEverythingEachTime() throws IOException {
+		try (Writer writer = Files.newBufferedWriter(file.toPath(), StandardCharsets.UTF_8)) {
+			long seq = 0;
+			for (int i = 0; i < 200_000; i++)
+				writer.write(CsvLine.format(++seq, "coins::" + i, "long", new byte[8], "1") + "\n");
+			for (int i = 0; i < 5_000; i++)
+				writer.write(CsvLine.format(++seq, "queue::" + (i % 50) + "::*", null, null, null) + "\n");
+		}
+
+		VariableStore store = new VariableStore();
+		assertTimeoutPreemptively(Duration.ofSeconds(15), () -> open(store));
+		assertEquals(200_000, store.size());
+	}
+
+	@Test
+	void doesNotRewriteTheWholeLogOnEveryWriteHoweverLowTheRatio() throws IOException {
+		for (double ratio : new double[] {1.0, 0.5, 0, -3, Double.NaN}) {
+			Files.deleteIfExists(file.toPath());
+			RecordingLog mine = new RecordingLog();
+			CsvChangeLog changeLog = new CsvChangeLog(file, ratio, mine);
+			VariableStore store = new VariableStore();
+			changeLog.open(store);
+
+			long seq = 0;
+			for (int i = 0; i < 2_000; i++)
+				write(changeLog, store, "key" + i, ++seq);
+			for (int i = 0; i < 500; i++)
+				write(changeLog, store, "key1", ++seq);
+			changeLog.close();
+
+			long rewrites = mine.lines().stream().filter(line -> line.contains("compacted")).count();
+			assertTrue(rewrites <= 3, "a ratio of " + ratio + " rewrote the log " + rewrites + " times");
+			assertTrue(mine.sawWarning("compact-when"), "nothing said " + ratio + " is not usable");
+		}
+	}
+
+	private static void write(CsvChangeLog changeLog, VariableStore store, String name, long seq) {
+		store.set(name, "long", new byte[8], "1", seq);
+		changeLog.append(seq, name, "long", new byte[8], "1");
+		changeLog.maybeCompact(store, seq);
+	}
+
+	/**
+	 * An update of a variable that was already there, cut at every byte, for a number and
+	 * for text. Each restart after has to give back what the one before it held, and the
+	 * servers have to be told that something may be missing.
+	 */
+	@Test
+	void neverTurnsAHalfWrittenUpdateIntoAValueOrADelete() throws IOException {
+		byte[][][] updates = {{Numbers.writeLong(5_000), Numbers.writeLong(1_000_000)},
+				{"member".getBytes(StandardCharsets.UTF_8), "administrator".getBytes(StandardCharsets.UTF_8)}};
+		for (byte[][] update : updates) {
+			String before = CsvLine.format(1, "coins::steve", "long", update[0], "old") + "\n";
+			byte[] whole = (before + CsvLine.format(2, "coins::steve", "long", update[1], "new"))
+					.getBytes(StandardCharsets.UTF_8);
+			for (int cut = before.length() + 1; cut <= whole.length; cut++) {
+				Files.write(file.toPath(), Arrays.copyOf(whole, cut));
+
+				CsvChangeLog first = new CsvChangeLog(file, 2.0, log);
+				VariableStore store = new VariableStore();
+				long seq = first.open(store);
+				assertTrue(first.mayBeMissingKeys());
+				assertArrayEquals(update[0], store.get("coins::steve").value, "cut at " + cut);
+				first.append(seq + 1, "other", "long", new byte[8], "0");
+				first.close();
+
+				VariableStore again = new VariableStore();
+				open(again);
+				assertArrayEquals(update[0], again.get("coins::steve").value, "second restart, cut at " + cut);
+			}
+		}
+	}
+
+	@Test
+	void findsTheEndOfALineThatWasCutOffAfterMegabytes() throws IOException {
+		String kept = CsvLine.format(1, "safe", "long", new byte[8], "1") + "\n";
+		Files.writeString(file.toPath(), kept + "2, blob, string, " + "ab".repeat(3_000_000));
+
+		VariableStore store = new VariableStore();
+		open(store);
+
+		assertEquals(Set.of("safe"), values(store).keySet());
+	}
+
+	/** The disk was full for a moment. The write is live in memory and nowhere else. */
+	@Test
+	void doesNotClaimACleanStopAfterAWriteTheDiskRefused() throws Exception {
+		CsvChangeLog changeLog = new CsvChangeLog(file, 2.0, log);
+		VariableStore store = new VariableStore();
+		changeLog.open(store);
+		write(changeLog, store, "a", 1);
+
+		Field out = CsvChangeLog.class.getDeclaredField("out");
+		out.setAccessible(true);
+		Writer real = (Writer) out.get(changeLog);
+		out.set(changeLog, new FilterWriter(real) {
+			@Override
+			public void write(String text, int from, int length) throws IOException {
+				throw new IOException("No space left on device");
+			}
+		});
+		write(changeLog, store, "b", 2);
+		out.set(changeLog, real);
+		write(changeLog, store, "c", 3);
+		changeLog.close();
+
+		CsvChangeLog reopened = new CsvChangeLog(file, 2.0, log);
+		reopened.open(new VariableStore());
+		assertTrue(reopened.mayBeMissingKeys());
+		reopened.compact(store, 3);
+		reopened.close();
+
+		reopened = new CsvChangeLog(file, 2.0, log);
+		reopened.open(new VariableStore());
+		assertFalse(reopened.mayBeMissingKeys(), "everything in memory has been written out since");
+		reopened.close();
+	}
+
+	/** It has to come up on a full disk too, or every server refuses every write until somebody makes room. */
+	@Test
+	void needsNoRoomOnTheDiskToOpen() throws IOException {
+		CsvChangeLog changeLog = new CsvChangeLog(file, 2.0, log);
+		VariableStore store = new VariableStore();
+		changeLog.open(store);
+		write(changeLog, store, "a", 1);
+		changeLog.close();
+		String closed = fileText();
+
+		changeLog = new CsvChangeLog(file, 2.0, log);
+		changeLog.open(new VariableStore());
+		assertFalse(changeLog.mayBeMissingKeys());
+		String opened = fileText();
+		assertTrue(closed.startsWith(opened) && opened.length() < closed.length(), "opening wrote: " + opened);
+
+		// killed here, with nothing more written: it must not pass for a clean stop
+		CsvChangeLog after = new CsvChangeLog(file, 2.0, log);
+		after.open(new VariableStore());
+		assertTrue(after.mayBeMissingKeys());
+		after.close();
+		changeLog.close();
+	}
+
+	/** The marker is taken off the end of the file, so it must never be mistaken for one of these. */
+	@Test
+	void takesNothingButTheMarkerOffTheEnd() throws IOException {
+		for (String display : new String[] {"# closed", "x# closed", "\n# closed", "\r# closed", "\"# closed"}) {
+			Files.deleteIfExists(file.toPath());
+			CsvChangeLog changeLog = new CsvChangeLog(file, 2.0, log);
+			changeLog.open(new VariableStore());
+			changeLog.append(1, "a", "string", new byte[] {1}, display);
+			changeLog.flush();
+			String killed = fileText();
+
+			for (int restart = 0; restart < 3; restart++) {
+				VariableStore store = new VariableStore();
+				open(store);
+				assertArrayEquals(new byte[] {1}, store.get("a").value, "display " + display);
+				assertTrue(fileText().startsWith(killed), "part of the line went missing: " + fileText());
+			}
+			changeLog.close();
+		}
+	}
+
+	/** A copy an admin put back by hand can end in the marker and still be days old. */
+	@Test
+	void neverTrustsTheBackupToBeComplete() throws IOException {
+		CsvChangeLog changeLog = new CsvChangeLog(file, 2.0, log);
+		VariableStore store = new VariableStore();
+		changeLog.open(store);
+		write(changeLog, store, "a", 1);
+		changeLog.close();
+		Files.move(file.toPath(), new File(folder, "network.csv.bak").toPath());
+
+		CsvChangeLog recovered = new CsvChangeLog(file, 2.0, log);
+		VariableStore back = new VariableStore();
+		recovered.open(back);
+		recovered.close();
+		assertEquals(1, back.size());
+		assertTrue(recovered.mayBeMissingKeys());
+	}
+
+	/** Writes sit in a buffer, so a full disk usually shows up here and not when they are made. */
+	@Test
+	void doesNotClaimACleanStopAfterAFlushTheDiskRefused() throws Exception {
+		CsvChangeLog changeLog = new CsvChangeLog(file, 2.0, log);
+		VariableStore store = new VariableStore();
+		changeLog.open(store);
+		write(changeLog, store, "a", 1);
+
+		Field out = CsvChangeLog.class.getDeclaredField("out");
+		out.setAccessible(true);
+		Writer real = (Writer) out.get(changeLog);
+		out.set(changeLog, new FilterWriter(real) {
+			@Override
+			public void flush() throws IOException {
+				throw new IOException("No space left on device");
+			}
+		});
+		changeLog.flush();
+		out.set(changeLog, real);
+		changeLog.close();
+
+		CsvChangeLog reopened = new CsvChangeLog(file, 2.0, log);
+		reopened.open(new VariableStore());
+		reopened.close();
+		assertTrue(reopened.mayBeMissingKeys());
+	}
+
+	/** Once everything in memory is on the disk again, the servers can go back to resuming. */
+	@Test
+	void trustsItselfAgainAfterACompaction() throws Exception {
+		CsvChangeLog changeLog = new CsvChangeLog(file, 2.0, log);
+		VariableStore store = new VariableStore();
+		changeLog.open(store);
+		write(changeLog, store, "a", 1);
+		Field lost = CsvChangeLog.class.getDeclaredField("lostWrites");
+		lost.setAccessible(true);
+		lost.set(changeLog, true);
+		changeLog.compact(store, 1);
+		changeLog.close();
+
+		CsvChangeLog reopened = new CsvChangeLog(file, 2.0, log);
+		reopened.open(new VariableStore());
+		reopened.close();
+		assertFalse(reopened.mayBeMissingKeys());
+	}
+
+	private static Map<String, String> values(VariableStore store) {
+		Map<String, String> values = new TreeMap<>();
+		store.entries().forEach(entry -> values.put(entry.getKey(),
+				HexFormat.of().formatHex(entry.getValue().value)));
+		return values;
+	}
+
+	/** What a power cut leaves behind, at every byte the last line could have been cut at. */
+	@Test
+	void losesOnlyTheLineThatWasCutOffWhereverTheCutLands() throws IOException {
+		CsvChangeLog changeLog = new CsvChangeLog(file, 2.0, log);
+		changeLog.open(new VariableStore());
+		changeLog.append(1, "safe", "long", Numbers.writeLong(1), "1");
+		changeLog.close();
+		int kept = (int) file.length();
+
+		changeLog = new CsvChangeLog(file, 2.0, log);
+		changeLog.open(new VariableStore());
+		changeLog.append(2, "torn::\u00e9\uD83D\uDE00", "long", Numbers.writeLong(7), "\u00e9");
+		changeLog.close();
+		byte[] whole = Files.readAllBytes(file.toPath());
+
+		for (int cut = kept; cut < whole.length; cut++) {
+			Files.write(file.toPath(), Arrays.copyOf(whole, cut));
+
+			CsvChangeLog reopened = new CsvChangeLog(file, 2.0, log);
+			VariableStore store = new VariableStore();
+			reopened.open(store);
+			assertNotNull(store.get("safe"), "cut at byte " + cut);
+			VariableEntry torn = store.get("torn::\u00e9\uD83D\uDE00");
+			if (torn != null)
+				assertEquals(7, Numbers.readLong("long", torn.value), "half a value was believed, cut at " + cut);
+
+			reopened.append(3, "after", "long", Numbers.writeLong(3), "3");
+			reopened.close();
+
+			VariableStore again = new VariableStore();
+			open(again);
+			assertNotNull(again.get("after"), "the first write after the cut at byte " + cut + " was lost");
+			assertNotNull(again.get("safe"));
+			assertEquals(values(store).get("torn::\u00e9\uD83D\uDE00"),
+					values(again).get("torn::\u00e9\uD83D\uDE00"),
+					"the half written line came back to life on the restart after, cut at " + cut);
+		}
+	}
+
+	@Test
+	void keepsTheVariableAListIsNamedAfterThroughARestart() throws IOException {
+		CsvChangeLog changeLog = new CsvChangeLog(file, 2.0, log);
+		changeLog.open(new VariableStore());
+		changeLog.append(1, "party", "long", Numbers.writeLong(1), "1");
+		changeLog.append(2, "party::a", "long", Numbers.writeLong(2), "2");
+		changeLog.append(3, "party::*", null, null, null);
+		changeLog.close();
+
+		VariableStore store = new VariableStore();
+		assertEquals(3, open(store));
+		assertEquals(Set.of("party"), values(store).keySet());
+	}
+
+	/**
+	 * Before 1.3.0 a cleared list took the variable it is named after with it. A script that
+	 * went on to delete that one as well left no line for it, since it was already gone, so
+	 * reading the old lines the new way would bring deleted variables back.
+	 */
+	@Test
+	void readsAListClearedBeforeThisVersionTheWayItWasMeant() throws IOException {
+		Files.writeString(file.toPath(), """
+				# skNetwork v2 seq=0
+				1, party, long, 0000000000000001, 1
+				2, party::a, long, 0000000000000002, 2
+				3, party::*, , ,\s
+				4, guild, long, 0000000000000004, 4
+				5, guild::*, , ,
+				6, plain, long, 0000000000000006, 6
+				""", StandardCharsets.UTF_8);
+
+		VariableStore store = new VariableStore();
+		assertEquals(6, open(store));
+		assertEquals(Set.of("plain"), values(store).keySet());
 	}
 
 	/** Everything that is not a comment: the lines the replay actually reads. */

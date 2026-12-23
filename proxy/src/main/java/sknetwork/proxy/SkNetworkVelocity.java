@@ -81,7 +81,7 @@ public final class SkNetworkVelocity {
 			server.actions(this::connect);
 			server.reloader(() -> ProxySettings.from(new NodeConfig(loadConfig())));
 		} catch (IOException e) {
-			logger.error("could not bind {}:{} - {}", settings.bind(), settings.port(), e.getMessage());
+			logger.error("could not start on {}:{} - {}", settings.bind(), settings.port(), e.getMessage());
 			server = null;
 			return;
 		}

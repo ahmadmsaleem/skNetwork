@@ -46,7 +46,8 @@ flush-interval: 100ms
 # The log appends, so a variable written a thousand times is a thousand lines but
 # one value. At 2.0 the file is compacted once it holds more than twice as many
 # lines as there are live keys. Lower compacts more often and keeps the file
-# small; higher leaves it alone at the cost of a slower startup read.
+# small; higher leaves it alone at the cost of a slower startup read. 1.5 is the
+# lowest it goes, because below that nearly every write rewrites the whole file.
 compact-when: 2.0
 
 # Variables that are shared across the network but never written to the log.

@@ -9,6 +9,10 @@ dependencies {
     testImplementation(project(":proxy"))
     testImplementation(project(":spigot"))
 
+    // compileOnly in the spigot half, so the classes that touch Skript need them here
+    testImplementation("io.papermc.paper:paper-api:${rootProject.property("paperApiVersion")}")
+    testImplementation("com.github.SkriptLang:Skript:${rootProject.property("skriptVersion")}")
+
     testImplementation(platform("org.junit:junit-bom:5.13.4"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

@@ -1,5 +1,7 @@
 package sknetwork.proxy.core;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -12,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 
 import sknetwork.common.Frame;
@@ -27,9 +30,15 @@ import sknetwork.common.RemoteServer;
 
 final class BackendConnection {
 
-	private static final Outgoing POISON = new Outgoing(-1, null);
+	private static final int BUFFER_BYTES = 64 * 1024;
 
-	private record Outgoing(long seq, Frame frame) {
+	/** A writer that never catches up still has to flush, or a small frame could wait on it for good. */
+	private static final int FRAMES_PER_FLUSH = 256;
+
+	private static final Outgoing POISON = new Outgoing(-1, null, null);
+
+	/** Either one frame or a catch-up, whose frames are only made as they are written. */
+	private record Outgoing(long seq, Frame frame, Iterator<Frame> catchUp) {
 	}
 
 	private final NetworkServer server;
@@ -45,6 +54,7 @@ final class BackendConnection {
 	private volatile boolean ready;
 	private volatile long lastSeq;
 	private volatile long manifestVersion;
+	private boolean provedInStep;
 	private DataInputStream in;
 	private DataOutputStream out;
 
@@ -100,7 +110,7 @@ final class BackendConnection {
 	void send(long seq, Frame frame) {
 		if (closed.get())
 			return;
-		outbound.add(new Outgoing(seq, frame));
+		outbound.add(new Outgoing(seq, frame, null));
 
 		long waiting = queuedBytes.addAndGet(frame.payload.length);
 		if (waiting > server.backlogLimit() && !closed.get()) {
@@ -111,10 +121,21 @@ final class BackendConnection {
 		}
 	}
 
+	/**
+	 * Queues everything a joining backend has missed. None of it counts towards the
+	 * backlog limit: it asked for all of it at once, so the size says nothing about
+	 * whether it is reading. Counted, a snapshot past the limit got the backend dropped
+	 * and it came straight back for the same snapshot, so it could never sync.
+	 */
+	void sendCatchUp(Iterator<Frame> frames) {
+		if (!closed.get())
+			outbound.add(new Outgoing(-1, null, frames));
+	}
+
 	private void readerLoop() {
 		try {
-			in = new DataInputStream(socket.getInputStream());
-			out = new DataOutputStream(socket.getOutputStream());
+			in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), BUFFER_BYTES));
+			out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), BUFFER_BYTES));
 
 			if (!handshake())
 				return;
@@ -206,6 +227,11 @@ final class BackendConnection {
 	private void handle(Frame frame) throws IOException {
 		PacketIn packet = frame.reader();
 
+		if (!provedInStep && (frame.opcode == Protocol.PING || frame.opcode == Protocol.MUTATE)) {
+			provedInStep = true;
+			server.provedInStep(this);
+		}
+
 		switch (frame.opcode) {
 			case Protocol.MUTATE -> server.submitMutation(this, new Mutation(
 					packet.int64(),
@@ -217,7 +243,7 @@ final class BackendConnection {
 					packet.nullableBytes(),
 					packet.bool(),
 					packet.nullableString()));
-			case Protocol.PING -> send(new PacketOut(Protocol.PONG).int64(packet.int64()).frame());
+			case Protocol.PING -> server.submitPing(this, packet.int64());
 			case Protocol.FETCH -> sendFiles(packet);
 			case Protocol.LOAD_RESULT -> reportLoad(packet);
 			case Protocol.SERVER_INFO -> server.serverInfo(this, RemoteServer.read(packet));
@@ -295,15 +321,31 @@ final class BackendConnection {
 	}
 
 	private void writerLoop() {
+		long written = lastSeq;
+		int unflushed = 0;
 		try {
 			while (!closed.get()) {
-				Outgoing outgoing = outbound.take();
+				Outgoing outgoing = unflushed < FRAMES_PER_FLUSH ? outbound.poll() : null;
+				if (outgoing == null) {
+					out.flush();
+					unflushed = 0;
+					lastSeq = written;
+					outgoing = outbound.take();
+				}
 				if (outgoing == POISON)
 					return;
-				outgoing.frame().write(out);
+
+				if (outgoing.catchUp() != null) {
+					while (outgoing.catchUp().hasNext() && !closed.get())
+						outgoing.catchUp().next().append(out);
+					continue;
+				}
+
+				outgoing.frame().append(out);
+				unflushed++;
 				queuedBytes.addAndGet(-outgoing.frame().payload.length);
 				if (outgoing.seq() >= 0)
-					lastSeq = outgoing.seq();
+					written = outgoing.seq();
 			}
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();

@@ -2,6 +2,7 @@ package sknetwork.spigot;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -92,8 +93,18 @@ final class ScriptSync {
 		return lastErrors;
 	}
 
+	/** Only counts. Hashing them as well read every pushed script twice for each {@code /sknet}. */
 	int fileCount() {
-		return onDisk().size();
+		if (!root.isDirectory())
+			return 0;
+		try (Stream<Path> walk = Files.walk(root.toPath())) {
+			return (int) walk.filter(Files::isRegularFile)
+					.filter(file -> file.toString().endsWith(ScriptPath.EXTENSION))
+					.count();
+		} catch (IOException | UncheckedIOException e) {
+			plugin.getLogger().warning("could not read " + root + ": " + e.getMessage());
+			return 0;
+		}
 	}
 
 	/**

@@ -1,18 +1,23 @@
 package sknetwork.spigot;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
-import java.util.ArrayList;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Logger;
 
 import sknetwork.common.Frame;
 import sknetwork.common.MutationMode;
@@ -26,8 +31,38 @@ import sknetwork.common.RemoteServer;
 
 final class ProxyClient {
 
+	/** The server this connection belongs to. */
+	interface Host {
+
+		Logger logger();
+
+		String skriptVersion();
+
+		long manifestVersion();
+
+		boolean usePlayerUuids();
+
+		boolean needsFullSnapshot();
+
+		void requestFullSnapshot();
+
+		/** This server holds something under that name which the network may never have had. */
+		void unsynced(String wireName);
+
+		/** A write was turned away. Whatever it changed on this server already is wrong now. */
+		void refused(String wireName);
+
+		void sessionEnded();
+
+		void disconnected();
+	}
+
 	private static final long RETRY_MIN_MS = 1_000;
 	private static final long RETRY_MAX_MS = 30_000;
+
+	private static final int BUFFER_BYTES = 64 * 1024;
+
+	private static final long LAST_WRITES_WAIT_MS = 5_000;
 
 	/**
 	 * Pings go out every five seconds, so this is half a minute of silence. A proxy
@@ -37,7 +72,14 @@ final class ProxyClient {
 	 */
 	private static final int PINGS_BEFORE_GIVING_UP = 6;
 
-	private final SkNetworkSpigot plugin;
+	/**
+	 * Nothing pings until a sync is over, so this is what notices a link that died while
+	 * one was arriving. Longer than the ping limit, since a busy proxy may take a while to
+	 * get to us.
+	 */
+	private static final int SYNC_SILENCE_MS = 60_000;
+
+	private final Host owner;
 	private final String host;
 	private final int port;
 	private final String token;
@@ -64,6 +106,30 @@ final class ProxyClient {
 	/** Main thread only: ping() runs on the scheduler and PONG lands via the applier. */
 	private int unansweredPings;
 
+	private volatile Thread reader;
+	private volatile Thread writer;
+
+	/**
+	 * Held to send or refuse a write, to start accepting them, and to end a session, so
+	 * that every write is either sent in a session that knows about it or refused.
+	 */
+	private final Object gate = new Object();
+
+	/**
+	 * The names of writes the proxy has not confirmed yet, oldest first. If the session
+	 * dies, any of them may have been lost, and a new name among them would otherwise be
+	 * a variable only this server has, with nothing left to say so.
+	 */
+	private final Queue<String> unconfirmed = new ArrayDeque<>();
+	private long sentWrites;
+	private long confirmedWrites;
+
+	/** When each unanswered ping went out, and how many writes were ahead of it. */
+	private final Deque<long[]> pingsOut = new ArrayDeque<>();
+
+	private int syncSilenceMs = SYNC_SILENCE_MS;
+	private long retryMinMs = RETRY_MIN_MS;
+
 	/** Sent in HELLO, so a brief disconnect costs a few deltas instead of the whole map. */
 	private volatile long lastSeq;
 
@@ -75,8 +141,8 @@ final class ProxyClient {
 	 */
 	private long retryDelay = RETRY_MIN_MS;
 
-	ProxyClient(SkNetworkSpigot plugin, String host, int port, String token, String serverName) {
-		this.plugin = plugin;
+	ProxyClient(Host owner, String host, int port, String token, String serverName) {
+		this.owner = owner;
 		this.host = host;
 		this.port = port;
 		this.token = token;
@@ -103,14 +169,30 @@ final class ProxyClient {
 		return inbound;
 	}
 
+	/** For tests, which cannot wait a second for every reconnect. Before {@link #start}. */
+	void timing(long retryMs, int syncSilenceMs) {
+		this.retryMinMs = retryMs;
+		this.retryDelay = retryMs;
+		this.syncSilenceMs = syncSilenceMs;
+	}
+
 	/** @return false when the session that finished syncing has already gone away */
 	boolean markReady() {
-		if (outbound == null)
-			return false;
-		state = SyncState.READY;
-		syncedAt = System.currentTimeMillis();
+		synchronized (gate) {
+			if (outbound == null)
+				return false;
+			state = SyncState.READY;
+			syncedAt = System.currentTimeMillis();
+			unansweredPings = 0;
+			pingsOut.clear();
+			confirmedWrites = sentWrites;
+			return true;
+		}
+	}
+
+	/** Anything at all from the proxy shows it is there, even while a ping waits its turn behind a backlog. */
+	void heard() {
 		unansweredPings = 0;
-		return true;
 	}
 
 	/** @return round trip to the proxy in ms, or -1 before the first reply */
@@ -119,8 +201,20 @@ final class ProxyClient {
 	}
 
 	void recordPong(long sentAt) {
-		latencyMs = Math.max(0, System.currentTimeMillis() - sentAt);
+		latencyMs = Math.max(0, (System.nanoTime() - sentAt) / 1_000_000);
 		unansweredPings = 0;
+
+		synchronized (gate) {
+			// the proxy answers in turn, so it is done with every write that was ahead of this
+			while (!pingsOut.isEmpty()) {
+				long[] ping = pingsOut.poll();
+				if (ping[0] != sentAt)
+					continue;
+				for (; confirmedWrites < ping[1]; confirmedWrites++)
+					unconfirmed.poll();
+				return;
+			}
+		}
 	}
 
 	void ping() {
@@ -133,19 +227,21 @@ final class ProxyClient {
 		if (unansweredPings >= PINGS_BEFORE_GIVING_UP) {
 			unansweredPings = 0;
 			lastError = "no answer to " + PINGS_BEFORE_GIVING_UP + " pings";
-			plugin.getLogger().warning("the proxy has not answered the last " + PINGS_BEFORE_GIVING_UP
+			owner.logger().warning("the proxy has not answered the last " + PINGS_BEFORE_GIVING_UP
 					+ " pings, dropping the connection. Writes since the last answer may never have "
 					+ "arrived, so the next sync pulls everything rather than resuming.");
 			// resuming would keep whatever was written into the void as this server's truth
-			DeltaApplier applier = plugin.applier();
-			if (applier != null)
-				applier.requestFullSnapshot();
+			owner.requestFullSnapshot();
 			dropConnection();
 			return;
 		}
 
 		unansweredPings++;
-		queue.add(new PacketOut(Protocol.PING).int64(System.currentTimeMillis()).frame());
+		long now = System.nanoTime();
+		synchronized (gate) {
+			pingsOut.add(new long[] {now, sentWrites});
+			queue.add(new PacketOut(Protocol.PING).int64(now).frame());
+		}
 	}
 
 	long lastSeq() {
@@ -160,11 +256,24 @@ final class ProxyClient {
 		running = true;
 		Thread thread = new Thread(this::connectLoop, "skNetwork-client");
 		thread.setDaemon(true);
+		reader = thread;
 		thread.start();
 	}
 
+	/** Sends what is still queued and lets the proxy read all of it before hanging up. */
 	void stop() {
 		running = false;
+		BlockingQueue<Frame> queue = outbound;
+		Thread sending = writer;
+		Socket open = socket;
+		if (state == SyncState.READY && queue != null && sending != null && open != null)
+			try {
+				queue.add(POISON);
+				sending.join(LAST_WRITES_WAIT_MS);
+				reader.join(1_000);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
 		closeSocket();
 	}
 
@@ -176,6 +285,24 @@ final class ProxyClient {
 		closeSocket();
 	}
 
+
+	/**
+	 * Something under that name changed on this server that must not change on the network.
+	 * Only a full copy brings it back, so this connects again for one, after sending what
+	 * was already waiting.
+	 */
+	void startOver(String wireName) {
+		synchronized (gate) {
+			BlockingQueue<Frame> queue = outbound;
+			if (state != SyncState.READY || queue == null) {
+				// the sync that is running or on its way can still put this right
+				owner.refused(wireName);
+				return;
+			}
+			owner.requestFullSnapshot();
+			queue.add(POISON);
+		}
+	}
 
 	/** Queues a frame if there is a live session. Used by the script sync. */
 	boolean send(Frame frame) {
@@ -225,8 +352,16 @@ final class ProxyClient {
 		return send(out.string(command).frame());
 	}
 
-	boolean sendMutation(MutationMode mode, String name, String type, byte[] value, String display) {
-		return sendMutation(mode, name, type, value, null, null, display, false) != 0;
+	/** Sends a set or delete that Skript has already made on this server. */
+	void write(MutationMode mode, String name, String type, byte[] value, String display) {
+		synchronized (gate) {
+			if (sendMutation(mode, name, type, value, null, null, display, false) == 0) {
+				owner.refused(name);
+				return;
+			}
+			unconfirmed.add(name);
+			sentWrites++;
+		}
 	}
 
 	/**
@@ -261,26 +396,26 @@ final class ProxyClient {
 				session();
 			} catch (IOException e) {
 				lastError = describe(e);
-				if (state == SyncState.READY || state == SyncState.SYNCING)
-					plugin.getLogger().warning("lost the proxy: " + describe(e)
+				if (!running)
+					owner.logger().info("disconnected from the proxy");
+				else if (state == SyncState.READY || state == SyncState.SYNCING)
+					owner.logger().warning("lost the proxy: " + describe(e)
 							+ " - reads still work from the mirror, writes are refused until it is back");
 				else
-					plugin.getLogger().info("proxy at " + describeTarget() + " unreachable ("
+					owner.logger().info("proxy at " + describeTarget() + " unreachable ("
 							+ describe(e) + "), retrying in " + (retryDelay / 1000) + "s");
 			} catch (RuntimeException e) {
 				lastError = e.toString();
-				plugin.getLogger().severe("connection failed: " + e);
+				owner.logger().severe("connection failed: " + e);
 			} finally {
 				boolean wasReady = state == SyncState.READY;
 				state = SyncState.DISCONNECTED;
 				if (wasReady)
-					plugin.onDisconnected();
+					owner.disconnected();
 				// whatever is queued belongs to the dead session, and the reconnect
 				// brings a fresh snapshot anyway
 				inbound.clear();
-				DeltaApplier applier = plugin.applier();
-				if (applier != null)
-					applier.sessionEnded();
+				owner.sessionEnded();
 				closeSocket();
 			}
 
@@ -302,24 +437,31 @@ final class ProxyClient {
 		Socket connection = new Socket();
 		connection.setTcpNoDelay(true);
 		connection.connect(new InetSocketAddress(host, port), 5_000);
+		connection.setSoTimeout(syncSilenceMs);
 		socket = connection;
+		// stop() had no socket to close while we were still connecting
+		if (!running) {
+			connection.close();
+			throw new IOException("stopped while connecting");
+		}
 
-		DataInputStream in = new DataInputStream(connection.getInputStream());
-		DataOutputStream out = new DataOutputStream(connection.getOutputStream());
+		DataInputStream in = new DataInputStream(
+				new BufferedInputStream(connection.getInputStream(), BUFFER_BYTES));
+		DataOutputStream out = new DataOutputStream(
+				new BufferedOutputStream(connection.getOutputStream(), BUFFER_BYTES));
 
 		// asking to resume would keep writes the proxy refused while we were away.
 		// only a full snapshot puts those right.
-		DeltaApplier applier = plugin.applier();
-		long resumeFrom = applier != null && applier.needsFullSnapshot() ? 0 : lastSeq;
+		long resumeFrom = owner.needsFullSnapshot() ? 0 : lastSeq;
 
 		new PacketOut(Protocol.HELLO)
 				.string(serverName)
 				.string(token)
 				.varInt(Protocol.VERSION)
-				.string(plugin.skriptVersion())
+				.string(owner.skriptVersion())
 				.int64(resumeFrom)
-				.int64(plugin.manifestVersion())
-				.bool(plugin.usePlayerUuids())
+				.int64(owner.manifestVersion())
+				.bool(owner.usePlayerUuids())
 				.frame()
 				.write(out);
 
@@ -327,7 +469,7 @@ final class ProxyClient {
 		if (reply.opcode == Protocol.REJECT) {
 			String reason = reply.reader().string();
 			lastError = reason;
-			plugin.getLogger().severe("proxy rejected this server: " + reason);
+			owner.logger().severe("proxy rejected this server: " + reason);
 			throw new IOException("rejected: " + reason);
 		}
 		if (reply.opcode != Protocol.WELCOME)
@@ -335,56 +477,59 @@ final class ProxyClient {
 
 		BlockingQueue<Frame> queue = new LinkedBlockingQueue<>();
 		outbound = queue;
-		retryDelay = RETRY_MIN_MS;
+		retryDelay = retryMinMs;
 
 		PacketIn welcome = reply.reader();
 		long proxySeq = welcome.int64();
 		boolean resuming = welcome.bool();
 
+		// if this one is cut short, some values are new and some are not, and resuming
+		// from before it would never put that right
+		if (!resuming)
+			owner.requestFullSnapshot();
+
 		state = SyncState.SYNCING;
-		plugin.getLogger().info("connected to the proxy at " + describeTarget() + ", "
+		owner.logger().info("connected to the proxy at " + describeTarget() + ", "
 				+ (resuming ? "resuming from seq " + resumeFrom : "pulling a full snapshot")
 				+ " (proxy is at seq " + proxySeq + ")");
 
-		Thread writer = new Thread(() -> writerLoop(queue, out, connection), "skNetwork-client-writer");
-		writer.setDaemon(true);
-		writer.start();
+		Thread sending = new Thread(() -> writerLoop(queue, out, connection), "skNetwork-client-writer");
+		sending.setDaemon(true);
+		writer = sending;
+		sending.start();
 
 		try {
-			while (running) {
-				inbound.add(Frame.read(in));
+			// ends when the socket does, and stop() still wants it read until then
+			while (true) {
+				Frame frame = Frame.read(in);
+				inbound.add(frame);
+				// all of it is here, so silence means nothing now: applying it can take longer
+				// than any limit, and after that it is the pings that notice a dead link
+				if (frame.opcode == Protocol.SYNCED)
+					connection.setSoTimeout(0);
 			}
 		} finally {
-			outbound = null;
-			queue.add(POISON);
-			// a write can still slip in behind the poison from Skript's thread, because it
-			// checked the state a moment before it flipped. the writer never sees those.
-			// draining may take the poison too, so a second one keeps the writer from
-			// parking on this queue for good
-			markUnsent(queue);
+			synchronized (gate) {
+				outbound = null;
+				// Skript already has these, and whether the proxy ever did is anyone's guess
+				unconfirmed.forEach(owner::unsynced);
+				unconfirmed.clear();
+				confirmedWrites = sentWrites;
+			}
 			queue.add(POISON);
 		}
 	}
 
 	private void writerLoop(BlockingQueue<Frame> queue, DataOutputStream out, Socket connection) {
-		Frame frame = null;
 		try {
-			while (true) {
-				frame = queue.take();
-				if (frame == POISON)
-					return;
-				frame.write(out);
-			}
+			FrameWriter.run(queue, out, POISON);
+			sayGoodbye(connection);
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 		} catch (IOException e) {
 			lastError = describe(e);
-			// this one and whatever is queued behind it never reached the proxy. Skript has
-			// already put the sets and deletes among them in its own map, so they are marked
-			// for the full snapshot that puts this server back in step
-			markUnsent(frame);
-			markUnsent(queue);
-			// this session's socket, never whichever one happens to be current
+			// this session's socket, never whichever one happens to be current. the reader
+			// then ends the session, which is what deals with the writes that were lost
 			try {
 				connection.close();
 			} catch (IOException ignored) {
@@ -392,33 +537,22 @@ final class ProxyClient {
 		}
 	}
 
-	private void markUnsent(BlockingQueue<Frame> queue) {
-		List<Frame> left = new ArrayList<>();
-		queue.drainTo(left);
-		for (Frame frame : left)
-			markUnsent(frame);
-	}
-
-	/** Only a plain set or delete has a local copy to repair; an atomic never touched Skript's map. */
-	private void markUnsent(Frame frame) {
-		if (frame == null || frame == POISON || frame.opcode != Protocol.MUTATE)
-			return;
-		DeltaApplier applier = plugin.applier();
-		if (applier == null)
-			return;
+	/**
+	 * Closing outright while the proxy is still sending resets the connection, and a reset
+	 * throws away what the proxy had not read yet. This way it reads all of it, then hangs up.
+	 */
+	private static void sayGoodbye(Socket connection) {
 		try {
-			PacketIn packet = frame.reader();
-			packet.int64();
-			MutationMode mode = MutationMode.byId((byte) packet.varInt());
-			if (mode == MutationMode.SET || mode == MutationMode.DELETE)
-				applier.markUnsynced(SkriptBridge.normalize(plugin.prefix() + packet.string()));
-		} catch (IOException | RuntimeException ignored) {
-			// our own frame, so this cannot happen; and if it did, a resume is the worst case
+			connection.shutdownOutput();
+		} catch (IOException ignored) {
+			// already gone, and whoever closed it knows why better than this does
 		}
 	}
 
 	/** A socket closed under us throws with no message, which used to read as "null". */
 	private static String describe(IOException e) {
+		if (e instanceof SocketTimeoutException && e.getMessage() != null && e.getMessage().startsWith("Read"))
+			return "the proxy went quiet during the sync";
 		if (e instanceof UnknownHostException)
 			return "unknown host " + e.getMessage();
 		String message = e.getMessage();

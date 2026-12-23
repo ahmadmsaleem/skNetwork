@@ -31,6 +31,7 @@ import sknetwork.common.Manifest;
 import sknetwork.common.MutationMode;
 import sknetwork.common.PacketOut;
 import sknetwork.common.Protocol;
+import sknetwork.common.RemoteServer;
 
 class NetworkServerTest {
 
@@ -414,6 +415,21 @@ class NetworkServerTest {
 		assertEquals(List.of("party::5"), connected("survival").sync().snapshot());
 	}
 
+	/** The servers kept it and the proxy did not, so it went missing on each of them as they restarted. */
+	@Test
+	void keepsTheVariableAListIsNamedAfter() throws IOException {
+		FakeBackend lobby = synced("lobby");
+		lobby.set("party", "long", Numbers.writeLong(1));
+		lobby.set("party::a", "long", Numbers.writeLong(2));
+
+		assertTrue(lobby.result(lobby.mutate(MutationMode.DELETE, "party::*", null, null)).ok());
+		assertEquals(List.of("party"), connected("survival").sync().snapshot());
+
+		// nothing was left in the list, so there is nothing to tell anyone
+		assertTrue(lobby.result(lobby.mutate(MutationMode.DELETE, "party::*", null, null)).ok());
+		assertEquals(3, server.sequence());
+	}
+
 	@Test
 	void spendsNoSequenceNumberDeletingWhatIsNotThere() throws IOException {
 		FakeBackend lobby = synced("lobby");
@@ -592,6 +608,247 @@ class NetworkServerTest {
 		frozen.close();
 	}
 
+	/** On a link slower than the proxy, the whole snapshot is waiting before the first of it is read. */
+	@Test
+	void syncsASnapshotLargerThanTheBacklogLimit() throws Exception {
+		FakeBackend lobby = synced("lobby");
+		fill(lobby, 60, 200 * 1024);
+		server.backlogLimit(1024 * 1024);
+
+		FakeBackend slow = connected("slow");
+		Thread.sleep(500);
+
+		assertEquals(60, slow.sync().snapshot().size());
+		assertFalse(log.sawWarning("not reading what the proxy sends"));
+	}
+
+	@Test
+	void resumesABackendThatMissedMoreThanTheBacklogLimit() throws Exception {
+		FakeBackend lobby = synced("lobby");
+		lobby.set("blob::0", "long", Numbers.writeLong(1));
+		FakeBackend before = synced("slow");
+		before.ping(1);
+		before.close();
+		fill(lobby, 60, 200 * 1024);
+		server.backlogLimit(1024 * 1024);
+
+		FakeBackend slow = connect("slow", TOKEN, Protocol.VERSION, 1);
+		Thread.sleep(500);
+		FakeBackend.Sync sync = slow.sync();
+
+		assertTrue(sync.resumed());
+		assertEquals(60, sync.replayed().size());
+		assertFalse(log.sawWarning("not reading what the proxy sends"));
+	}
+
+	@Test
+	void dropsABackendThatFreezesHalfwayThroughItsSnapshot() throws Exception {
+		FakeBackend lobby = synced("lobby");
+		fill(lobby, 100, 200 * 1024);
+		server.backlogLimit(1024 * 1024);
+
+		FakeBackend frozen = connected("frozen");
+		await(() -> isReady("frozen"), "never registered");
+		for (int i = 0; i < 100; i++)
+			lobby.set("blob::" + i, "string", new byte[200 * 1024]);
+
+		awaitWarning("not reading what the proxy sends");
+		await(() -> server.connectionCount() == 1, "the frozen backend was never dropped");
+		assertEquals(1, lobby.ping(1));
+		frozen.close();
+	}
+
+	/** Writes that land while a snapshot is still going out have to arrive after it, in order. */
+	@Test
+	void sendsWritesMadeDuringASnapshotAfterIt() throws Exception {
+		FakeBackend lobby = synced("lobby");
+		fill(lobby, 60, 200 * 1024);
+
+		FakeBackend slow = connected("slow");
+		await(() -> isReady("slow"), "never registered");
+		for (int i = 0; i < 200; i++)
+			lobby.fireAndForget(MutationMode.SET, "blob::0", "long", Numbers.writeLong(i));
+		lobby.deltaAt(260);
+
+		FakeBackend.Sync sync = slow.sync();
+		assertEquals(60, sync.snapshot().size());
+		assertEquals(60, sync.seq());
+		assertTrue(sync.replayed().isEmpty());
+		for (int i = 0; i < 200; i++) {
+			FakeBackend.Delta delta = slow.delta();
+			assertEquals(61 + i, delta.seq());
+			assertEquals(i, Numbers.readLong("long", delta.value()));
+		}
+	}
+
+	/**
+	 * A crash loses what was not flushed yet, and the numbers of those writes are then
+	 * handed out again. A backend that saw them would otherwise look perfectly up to date.
+	 */
+	@Test
+	void doesNotResumeABackendAcrossACrashThatLostWrites() throws Exception {
+		server.stop();
+		File logFile = new File(folder, "network.csv");
+		NetworkServer doomed = null;
+		for (int attempt = 0; doomed == null && attempt < 20; attempt++) {
+			port = freePort();
+			NetworkServer started = new NetworkServer("127.0.0.1", port, TOKEN, logFile, 600_000, 2.0,
+					10_000, log);
+			try {
+				started.start();
+				doomed = started;
+			} catch (BindException taken) {
+				started.stop();
+			}
+		}
+		server = doomed;
+		FakeBackend before = synced("lobby");
+		for (int i = 0; i < 20; i++)
+			before.set("lost::" + i, "long", Numbers.writeLong(i));
+
+		// what is on disk right now is all a kill -9 would have left
+		File crashed = new File(folder, "crashed.csv");
+		Files.copy(logFile.toPath(), crashed.toPath());
+		server.stop();
+		server = start(crashed, 10_000);
+
+		FakeBackend first = synced("survival");
+		for (int i = 0; i < 40; i++)
+			first.set("new::" + i, "long", Numbers.writeLong(i));
+
+		FakeBackend.Sync sync = connect("lobby", TOKEN, Protocol.VERSION, 20).sync();
+		assertFalse(sync.resumed(), "lobby was told it only missed what came after 20");
+		assertEquals(40, sync.snapshot().size());
+	}
+
+	/** With no log the count starts from nothing, so it passes an old number while holding other data. */
+	@Test
+	void doesNotResumeABackendAcrossARestartThatKeptNothing() throws Exception {
+		FakeBackend before = synced("lobby");
+		for (int i = 0; i < 20; i++)
+			before.set("lost::" + i, "long", Numbers.writeLong(i));
+		server.stop();
+		server = start(null, 10_000);
+
+		FakeBackend first = synced("survival");
+		for (int i = 0; i < 40; i++)
+			first.set("new::" + i, "long", Numbers.writeLong(i));
+
+		FakeBackend.Sync sync = connect("lobby", TOKEN, Protocol.VERSION, 20).sync();
+		assertFalse(sync.resumed(), "lobby keeps 20 variables that no longer exist");
+		assertEquals(40, sync.snapshot().size());
+	}
+
+	/** Once a ping is answered, the backend stops remembering the writes before it. */
+	@Test
+	void keepsEveryWriteItVouchedForWhileStopping() throws Exception {
+		server.stop();
+		File logFile = new File(folder, "network.csv");
+		server = start(logFile, 10_000);
+		FakeBackend busy = synced("busy");
+		FakeBackend lobby = synced("lobby");
+		for (int i = 0; i < 300; i++)
+			busy.fireAndForget(MutationMode.SET, "blob::" + i, "string", new byte[200 * 1024]);
+		Thread stopping = new Thread(server::stop);
+		stopping.start();
+
+		int vouchedFor = 0;
+		try {
+			for (int i = 0; i < 1_000; i++) {
+				lobby.fireAndForget(MutationMode.SET, "late::" + i, "long", Numbers.writeLong(i));
+				lobby.ping(i);
+				vouchedFor = i + 1;
+			}
+		} catch (IOException | AssertionError hungUp) {
+			// what it never answered, the backend knows not to trust
+		}
+		stopping.join();
+		server = start(logFile, 10_000);
+
+		assertTrue(server.dump("late::*", 5_000).total() >= vouchedFor,
+				"answered for " + vouchedFor + ", kept " + server.dump("late::*", 5_000).total());
+	}
+
+	@Test
+	void doesNotEmptyTheNetworkForAListWithNoName() throws IOException {
+		FakeBackend lobby = synced("lobby");
+		lobby.set("coins", "long", Numbers.writeLong(1));
+		lobby.set("::left", "long", Numbers.writeLong(1));
+
+		assertTrue(lobby.result(lobby.mutate(MutationMode.DELETE, "::*", null, null)).ok());
+
+		assertEquals(1, server.variableCount());
+	}
+
+	/** It shook hands while the proxy was stopping, too late to be on the list of who to hang up on. */
+	@Test
+	void hangsUpOnABackendThatJoinsWhileItStops() throws Exception {
+		try (Socket late = new Socket("127.0.0.1", port)) {
+			late.setSoTimeout(5_000);
+			Thread.sleep(100);
+			server.stop();
+			new PacketOut(Protocol.HELLO).string("late").string(TOKEN).varInt(Protocol.VERSION)
+					.string("2.16.2").int64(0).int64(0).bool(true).frame()
+					.write(new DataOutputStream(late.getOutputStream()));
+
+			DataInputStream in = new DataInputStream(late.getInputStream());
+			assertThrows(IOException.class, () -> {
+				while (true)
+					Frame.read(in);
+			});
+			assertEquals(0, server.connectionCount());
+		}
+	}
+
+	/** What reached the proxy in time is kept, even if it had not got round to it yet. */
+	@Test
+	void keepsEveryWriteItReceivedBeforeACleanStop() throws Exception {
+		server.stop();
+		File logFile = new File(folder, "network.csv");
+		server = start(logFile, 10_000);
+		FakeBackend lobby = synced("lobby");
+		// large, so they are still being written out when the ping is answered
+		for (int i = 0; i < 200; i++)
+			lobby.fireAndForget(MutationMode.SET, "blob::" + i, "string", new byte[200 * 1024]);
+		// unlike a ping this is answered as soon as it is read, so the writes are in but not done
+		lobby.sendServerInfo(new RemoteServer("lobby", "", "", 1, List.of(), List.of()));
+		while (lobby.networkState().isEmpty())
+			assertTrue(server.connectionCount() == 1);
+
+		server.stop();
+		server = start(logFile, 10_000);
+
+		assertEquals(200, server.variableCount());
+	}
+
+	@Test
+	void stillResumesABackendAcrossACleanRestart() throws Exception {
+		server.stop();
+		File logFile = new File(folder, "network.csv");
+		server = start(logFile, 10_000);
+		FakeBackend before = synced("lobby");
+		for (int i = 0; i < 20; i++)
+			before.set("kept::" + i, "long", Numbers.writeLong(i));
+
+		server.stop();
+		server = start(logFile, 10_000);
+
+		assertTrue(connect("lobby", TOKEN, Protocol.VERSION, 20).sync().resumed());
+	}
+
+	private boolean isReady(String name) {
+		NetworkServer.Backend found = backend(name);
+		return found != null && found.ready();
+	}
+
+	private static void fill(FakeBackend backend, int count, int bytes) throws IOException {
+		byte[] blob = new byte[bytes];
+		long last = 0;
+		for (int i = 0; i < count; i++)
+			last = backend.mutate(MutationMode.SET, "blob::" + i, "string", blob);
+		backend.result(last);
+	}
+
 	@Test
 	void keepsEverySnapshotFrameUnderTheCapWhenValuesAreLarge() throws IOException {
 		FakeBackend lobby = synced("lobby");
@@ -752,9 +1009,27 @@ class NetworkServerTest {
 
 		server = start(logFile, 10_000, NamePatterns.of(List.of("session::*")));
 
-		assertFalse(connect("lobby", TOKEN, Protocol.VERSION, 1).sync().resumed());
+		FakeBackend lobby = connect("lobby", TOKEN, Protocol.VERSION, 1);
+		assertFalse(lobby.sync().resumed());
+		// a real backend pings every few seconds, but only once it has applied all of it
+		lobby.ping(1);
 		assertTrue(connect("lobby", TOKEN, Protocol.VERSION, 1).sync().resumed(),
 				"the second connection in this run has already been put right");
+	}
+
+	/** The snapshot was queued, but whether it arrived is anyone's guess. */
+	@Test
+	void doesNotResumeABackendThatNeverSaidItHadItsSnapshot() throws IOException {
+		File logFile = new File(folder, "network.csv");
+		server.stop();
+		server = start(logFile, 10_000, NamePatterns.of(List.of("session::*")));
+		synced("lobby").set("coins", "long", Numbers.writeLong(100));
+		server.stop();
+		server = start(logFile, 10_000, NamePatterns.of(List.of("session::*")));
+
+		connect("lobby", TOKEN, Protocol.VERSION, 1).close();
+
+		assertFalse(connect("lobby", TOKEN, Protocol.VERSION, 1).sync().resumed());
 	}
 
 	@Test
@@ -916,6 +1191,34 @@ class NetworkServerTest {
 			for (int i = 0; i < 16; i++)
 				lobby.take();
 		});
+	}
+
+	/**
+	 * A change carries the value it replaced as well, so two values that each fit made a
+	 * frame that did not. Every server hung up on reading it, and again on every resume.
+	 */
+	@Test
+	void sendsALargeValueThatReplacesAnother() throws IOException {
+		FakeBackend lobby = synced("lobby");
+		FakeBackend other = synced("other");
+		byte[] first = new byte[4_500_000];
+		byte[] second = new byte[4_500_000];
+		second[0] = 1;
+		lobby.fireAndForget(MutationMode.SET, "big", "string", first);
+		lobby.fireAndForget(MutationMode.SET, "big", "string", second);
+		lobby.fireAndForget(MutationMode.SET, "big", "string", new byte[] {2});
+
+		assertEquals(0, other.delta().value()[0]);
+		FakeBackend.Delta replaced = other.delta();
+		assertEquals(1, replaced.value()[0]);
+		assertNull(replaced.wasValue(), "there is no room for both");
+		assertNull(replaced.wasType());
+		assertEquals(second.length, other.delta().wasValue().length, "this one fits, so it is still sent");
+
+		other.ping(1);
+		FakeBackend.Sync resumed = connect("other", TOKEN, Protocol.VERSION, 1).sync();
+		assertTrue(resumed.resumed());
+		assertEquals(2, resumed.replayed().size());
 	}
 
 	private NetworkServer start(File logFile, int replayCapacity, NamePatterns noPersist)
