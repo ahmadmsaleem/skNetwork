@@ -103,7 +103,7 @@ final class SknetCommand implements CommandExecutor {
 			return;
 		}
 
-		applier.requestFullSnapshot();
+		applier.loop().requestFullSnapshot();
 		client.dropConnection();
 		sender.sendMessage(SknetStyle.row("Resync", "<green>asked for a full snapshot"));
 		sender.sendMessage(SknetStyle.note("reads keep working from the copy until it lands"));
@@ -160,17 +160,18 @@ final class SknetCommand implements CommandExecutor {
 			row(sender, "Storage", HELP_STORAGE, "<red>NOT CONFIGURED");
 
 		ScriptSync scripts = plugin.scripts();
-		if (scripts != null && scripts.fileCount() > 0)
+		int pushed = scripts == null ? 0 : scripts.fileCount();
+		if (pushed > 0)
 			row(sender, "Scripts", HELP_SCRIPTS,
 					"<white><count> <gray>pushed"
 							+ (scripts.appliedVersion() > 0 ? "<dark_gray>  manifest <version>" : "")
 							+ (scripts.lastErrors() == 0 ? "" : "<dark_gray>  -  <red><errors> <gray>error(s)"),
-					SknetStyle.text("count", Style.number(scripts.fileCount())),
+					SknetStyle.text("count", Style.number(pushed)),
 					SknetStyle.text("version", Style.number(scripts.appliedVersion())),
 					SknetStyle.text("errors", Style.number(scripts.lastErrors())));
 
 		row(sender, "Mirror", HELP_MIRROR, "<white><count> <gray>variables<dark_gray>  seq <seq>",
-				SknetStyle.text("count", Style.number(applier == null ? 0 : applier.mirroredCount())),
+				SknetStyle.text("count", Style.number(applier == null ? 0 : applier.loop().mirroredCount())),
 				SknetStyle.text("seq", Style.number(client == null ? 0 : client.lastSeq())));
 
 		long dropped = applier == null ? 0 : applier.dropped();

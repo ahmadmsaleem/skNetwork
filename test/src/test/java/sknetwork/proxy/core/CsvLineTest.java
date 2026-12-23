@@ -112,4 +112,19 @@ class CsvLineTest {
 		assertEquals("", fields[1]);
 		assertEquals("", fields[4]);
 	}
+
+	/** Every character there is, on its own, at either end and in the middle. */
+	@Test
+	void readsBackWhateverCharacterANameHolds() {
+		for (int c = 0; c <= Character.MAX_VALUE; c++) {
+			if (Character.isSurrogate((char) c))
+				continue;
+			for (String name : new String[] {"" + (char) c, (char) c + "a", "a" + (char) c, "a" + (char) c + "b"}) {
+				String[] fields = CsvLine.split(CsvLine.format(7, name, "string", new byte[] {1}, name).trim());
+				assertEquals(5, fields.length, "character " + c);
+				assertEquals(name, fields[1], "character " + c);
+				assertEquals(name, fields[4], "character " + c);
+			}
+		}
+	}
 }

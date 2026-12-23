@@ -106,8 +106,7 @@ public final class SkNetworkStorage extends VariablesStorage {
 		// /sknetproxy dump is here, on the server that owns the write
 		// Skript has already written this to its own map, so a refusal leaves this
 		// server holding a value the network never took
-		if (!plugin.sendMutation(mode, wireName, type, value, plugin.describe(type, value)))
-			plugin.warnDroppedWrite(name, true);
+		plugin.sendWrite(mode, wireName, type, value);
 		return true;
 	}
 }

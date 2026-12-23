@@ -41,10 +41,6 @@ import sknetwork.common.VariableName;
 
 public final class NetworkServer {
 
-	private static final int SNAPSHOT_CHUNK = 500;
-
-	private static final int SNAPSHOT_CHUNK_BYTES = Frame.MAX_LENGTH / 2;
-
 	private static final long DEFAULT_BACKLOG_BYTES = 64L * 1024 * 1024;
 
 	private final String bindHost;
@@ -59,7 +55,12 @@ public final class NetworkServer {
 	private final String logName;
 	private final long flushIntervalMs;
 
+	private static final Runnable LAST_WRITE = () -> {
+	};
+	private static final long LAST_WRITE_WAIT_MS = 5_000;
+
 	private final BlockingQueue<Runnable> writeQueue = new LinkedBlockingQueue<>();
+	private Thread writer;
 
 	private final ArrayDeque<Replayable> replay = new ArrayDeque<>();
 	private final int replayCapacity;
@@ -283,7 +284,7 @@ public final class NetworkServer {
 		serverSocket = socket;
 		running = true;
 
-		Thread writer = new Thread(this::writerLoop, "skNetwork-writer");
+		writer = new Thread(this::writerLoop, "skNetwork-writer");
 		writer.setDaemon(true);
 		writer.start();
 
@@ -317,10 +318,26 @@ public final class NetworkServer {
 			} catch (IOException ignored) {
 			}
 		}
+		finishWriting();
 		for (BackendConnection connection : new ArrayList<>(connections))
 			connection.close("proxy shutting down");
 
 		storage.close();
+	}
+
+	/**
+	 * The backends that sent these already hold them. Dropping them would lose a write that
+	 * reached the proxy in time, for no better reason than that it was next in line.
+	 */
+	private void finishWriting() {
+		if (writer == null)
+			return;
+		writeQueue.add(LAST_WRITE);
+		try {
+			writer.join(LAST_WRITE_WAIT_MS);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
 	}
 
 	private void acceptLoop() {
@@ -341,9 +358,12 @@ public final class NetworkServer {
 	}
 
 	private void writerLoop() {
-		while (running) {
+		while (true) {
 			try {
-				writeQueue.take().run();
+				Runnable next = writeQueue.take();
+				if (next == LAST_WRITE)
+					return;
+				next.run();
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 				return;
@@ -357,6 +377,9 @@ public final class NetworkServer {
 		warnIfNameTaken(connection);
 		warnIfPlayerKeysDiffer(connection);
 		connections.add(connection);
+		// stop() may have gone through the list a moment ago, and would never see this one
+		if (!running)
+			connection.close("proxy shutting down");
 	}
 
 	private void warnIfNameTaken(BackendConnection joining) {
@@ -567,8 +590,26 @@ public final class NetworkServer {
 				+ (servers.isEmpty() ? "every server" : String.join(", ", servers)));
 	}
 
+	/**
+	 * A backend only pings or writes once it has applied everything it was sent. Queueing
+	 * a full snapshot proves nothing: if the connection dies first, the backend comes back
+	 * with a number from before this proxy started, and must not be resumed from it.
+	 */
+	void provedInStep(BackendConnection backend) {
+		putRightThisRun.add(backend.name());
+	}
+
 	void submitMutation(BackendConnection origin, Mutation mutation) {
 		writeQueue.add(() -> applyAndBroadcast(origin, mutation));
+	}
+
+	/**
+	 * Answered in turn with the writes, so an answer means every write sent before it is
+	 * applied and on its way to the log. Answered straight away it only meant they had
+	 * arrived, and a proxy that was stopping then threw them away.
+	 */
+	void submitPing(BackendConnection origin, long nonce) {
+		writeQueue.add(() -> origin.send(new PacketOut(Protocol.PONG).int64(nonce).frame()));
 	}
 
 	void submitSync(BackendConnection target, long lastSeq) {
@@ -606,15 +647,11 @@ public final class NetworkServer {
 				outcome.delete() ? null : outcome.value(),
 				outcome.delete() ? null : outcome.display());
 
-		Frame delta = new PacketOut(Protocol.DELTA)
-				.int64(seq)
-				.varInt(outcome.delete() ? MutationMode.DELETE.id() : MutationMode.SET.id())
-				.string(name)
-				.nullableString(outcome.delete() ? null : outcome.type())
-				.nullableBytes(outcome.delete() ? null : outcome.value())
-				.nullableString(current == null ? null : current.type)
-				.nullableBytes(current == null ? null : current.value)
-				.frame();
+		Frame delta = delta(seq, name, outcome, current);
+		// a server hangs up on a frame this long, and again every time it resumes. going
+		// without the old value costs a script that listens for changes and nobody else
+		if (delta.payload.length >= Frame.MAX_LENGTH)
+			delta = delta(seq, name, outcome, null);
 
 		remember(seq, delta);
 
@@ -630,6 +667,18 @@ public final class NetworkServer {
 		log.debug("seq " + seq + " " + mutation.mode() + " " + name + " from " + origin.name());
 	}
 
+
+	private static Frame delta(long seq, String name, Outcome outcome, VariableEntry before) {
+		return new PacketOut(Protocol.DELTA)
+				.int64(seq)
+				.varInt(outcome.delete() ? MutationMode.DELETE.id() : MutationMode.SET.id())
+				.string(name)
+				.nullableString(outcome.delete() ? null : outcome.type())
+				.nullableBytes(outcome.delete() ? null : outcome.value())
+				.nullableString(before == null ? null : before.type)
+				.nullableBytes(before == null ? null : before.value)
+				.frame();
+	}
 
 	private Outcome resolve(Mutation mutation, VariableEntry current) {
 		if (VariableName.isTree(mutation.name()) && mutation.mode() != MutationMode.DELETE)
@@ -916,53 +965,25 @@ public final class NetworkServer {
 		target.sendWelcome(current, canResume);
 
 		if (canResume) {
-			int replayed = 0;
-			for (Replayable entry : replay) {
-				if (entry.seq() > lastSeq) {
-					target.send(entry.frame());
-					replayed++;
-				}
-			}
+			List<Frame> missed = new ArrayList<>();
+			for (Replayable entry : replay)
+				if (entry.seq() > lastSeq)
+					missed.add(entry.frame());
+			target.sendCatchUp(missed.iterator());
 			target.send(current, new PacketOut(Protocol.SYNCED).int64(current).bool(false).frame());
 			target.markReady();
 			sendStateTo(target);
 			target.send(pingFrame());
 			sendPropertiesTo(target);
 			pushTo(target);
-			log.info(target.name() + " resumed from seq " + lastSeq + ": " + replayed + " delta(s) replayed");
+			log.info(target.name() + " resumed from seq " + lastSeq + ": " + missed.size() + " delta(s) replayed");
 			return;
 		}
 
 		List<Map.Entry<String, VariableEntry>> pending = store.entries();
-		int start = 0;
-		while (start < pending.size()) {
-			PacketOut entries = PacketOut.body();
-			int end = start;
-			while (end < pending.size() && end - start < SNAPSHOT_CHUNK) {
-				Map.Entry<String, VariableEntry> entry = pending.get(end);
-
-				// measured before it is appended, not after: a value landing on a nearly
-				// full chunk would otherwise carry the frame past the cap, and a backend
-				// that cannot read its snapshot reconnects into the same one for ever
-				if (end > start && entries.size() + entrySize(entry) > SNAPSHOT_CHUNK_BYTES)
-					break;
-
-				entries.string(entry.getKey())
-						.nullableString(entry.getValue().type)
-						.nullableBytes(entry.getValue().value);
-				end++;
-			}
-
-			target.send(new PacketOut(Protocol.SNAPSHOT)
-					.varInt(end - start)
-					.raw(entries.payload())
-					.frame());
-			start = end;
-		}
-
+		target.sendCatchUp(new SnapshotFrames(pending));
 		target.send(current, new PacketOut(Protocol.SYNCED).int64(current).bool(true).frame());
 
-		putRightThisRun.add(target.name());
 		target.markReady();
 		sendStateTo(target);
 		target.send(pingFrame());
